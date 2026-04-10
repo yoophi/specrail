@@ -208,7 +208,17 @@ test("API supports streaming run events over SSE", async () => {
     assert.equal(resumeResponse.status, 200);
 
     const resumedEvents = await stream.waitForEvents(3);
+    assert.equal(resumedEvents.length, 3);
     assert.match(resumedEvents[2]?.summary ?? "", /Resumed Codex session/);
+
+    const cancelResponse = await fetch(`${baseUrl}/runs/${runPayload.run.id}/cancel`, {
+      method: "POST",
+    });
+    assert.equal(cancelResponse.status, 200);
+
+    const cancelledEvents = await stream.waitForEvents(4);
+    assert.equal(cancelledEvents.length, 4);
+    assert.match(cancelledEvents[3]?.summary ?? "", /Cancelled Codex session/);
     stream.close();
   });
 });
@@ -284,18 +294,357 @@ test("API supports resuming and cancelling a run", async () => {
   });
 });
 
+test("API supports updating track workflow and approval state", async () => {
+  await withServer(async (baseUrl) => {
+    const trackResponse = await fetch(`${baseUrl}/tracks`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        title: "Approval workflow",
+        description: "Exercise PATCH /tracks/:trackId.",
+      }),
+    });
+    const trackPayload = (await trackResponse.json()) as {
+      track: { id: string; status: string; specStatus: string; planStatus: string; updatedAt: string };
+    };
+
+    const patchResponse = await fetch(`${baseUrl}/tracks/${trackPayload.track.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        status: "review",
+        specStatus: "approved",
+        planStatus: "pending",
+      }),
+    });
+
+    assert.equal(patchResponse.status, 200);
+    const patchPayload = (await patchResponse.json()) as {
+      track: { id: string; status: string; specStatus: string; planStatus: string; updatedAt: string };
+    };
+    assert.equal(patchPayload.track.id, trackPayload.track.id);
+    assert.equal(patchPayload.track.status, "review");
+    assert.equal(patchPayload.track.specStatus, "approved");
+    assert.equal(patchPayload.track.planStatus, "pending");
+    assert.notEqual(patchPayload.track.updatedAt, trackPayload.track.updatedAt);
+
+    const getTrackResponse = await fetch(`${baseUrl}/tracks/${trackPayload.track.id}`);
+    const getTrackPayload = (await getTrackResponse.json()) as {
+      track: { status: string; specStatus: string; planStatus: string };
+    };
+    assert.equal(getTrackPayload.track.status, "review");
+    assert.equal(getTrackPayload.track.specStatus, "approved");
+    assert.equal(getTrackPayload.track.planStatus, "pending");
+  });
+});
+
+test("API lists tracks and runs with basic filters", async () => {
+  await withServer(async (baseUrl) => {
+    const trackOneResponse = await fetch(`${baseUrl}/tracks`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        title: "First track",
+        description: "Used for run listing",
+        priority: "high",
+      }),
+    });
+    const trackOne = (await trackOneResponse.json()) as { track: { id: string } };
+
+    const trackTwoResponse = await fetch(`${baseUrl}/tracks`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        title: "Second track",
+        description: "Used for completed run listing",
+        priority: "low",
+      }),
+    });
+    const trackTwo = (await trackTwoResponse.json()) as { track: { id: string } };
+
+    await fetch(`${baseUrl}/tracks/${trackOne.track.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ status: "ready" }),
+    });
+
+    const trackListResponse = await fetch(`${baseUrl}/tracks?priority=low`);
+    assert.equal(trackListResponse.status, 200);
+    const trackListPayload = (await trackListResponse.json()) as { tracks: Array<{ id: string; priority: string }> };
+    assert.deepEqual(trackListPayload.tracks.map((track) => track.id), [trackTwo.track.id]);
+
+    const trackStatusResponse = await fetch(`${baseUrl}/tracks?status=ready`);
+    const trackStatusPayload = (await trackStatusResponse.json()) as { tracks: Array<{ id: string }> };
+    assert.deepEqual(trackStatusPayload.tracks.map((track) => track.id), [trackOne.track.id]);
+
+    const runOneResponse = await fetch(`${baseUrl}/runs`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        trackId: trackOne.track.id,
+        prompt: "Start first run",
+      }),
+    });
+    const runOne = (await runOneResponse.json()) as { run: { id: string } };
+
+    const runTwoResponse = await fetch(`${baseUrl}/runs`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        trackId: trackTwo.track.id,
+        prompt: "Start second run",
+      }),
+    });
+    const runTwo = (await runTwoResponse.json()) as { run: { id: string } };
+
+    const cancelRunTwoResponse = await fetch(`${baseUrl}/runs/${runTwo.run.id}/cancel`, {
+      method: "POST",
+    });
+    assert.equal(cancelRunTwoResponse.status, 200);
+
+    const runListResponse = await fetch(`${baseUrl}/runs?trackId=${trackOne.track.id}`);
+    assert.equal(runListResponse.status, 200);
+    const runListPayload = (await runListResponse.json()) as { runs: Array<{ id: string; trackId: string }> };
+    assert.deepEqual(runListPayload.runs.map((run) => run.id), [runOne.run.id]);
+
+    const cancelledRunListResponse = await fetch(`${baseUrl}/runs?status=cancelled`);
+    const cancelledRunListPayload = (await cancelledRunListResponse.json()) as { runs: Array<{ id: string; status: string }> };
+    assert.deepEqual(cancelledRunListPayload.runs.map((run) => run.id), [runTwo.run.id]);
+  });
+});
+
+test("API paginates track listings and returns sort metadata", async () => {
+  await withServer(async (baseUrl) => {
+    const titles = ["Charlie", "Alpha", "Bravo"];
+
+    for (const title of titles) {
+      const response = await fetch(`${baseUrl}/tracks`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          title,
+          description: `${title} description`,
+        }),
+      });
+
+      assert.equal(response.status, 201);
+    }
+
+    const listResponse = await fetch(`${baseUrl}/tracks?page=2&pageSize=1&sortBy=title&sortOrder=asc`);
+    assert.equal(listResponse.status, 200);
+
+    const listPayload = (await listResponse.json()) as {
+      tracks: Array<{ title: string }>;
+      meta: {
+        page: number;
+        pageSize: number;
+        sortBy: string;
+        sortOrder: string;
+        total: number;
+        totalPages: number;
+        hasNextPage: boolean;
+        hasPrevPage: boolean;
+      };
+    };
+
+    assert.deepEqual(listPayload.tracks.map((track) => track.title), ["Bravo"]);
+    assert.deepEqual(listPayload.meta, {
+      page: 2,
+      pageSize: 1,
+      sortBy: "title",
+      sortOrder: "asc",
+      total: 3,
+      totalPages: 3,
+      hasNextPage: true,
+      hasPrevPage: true,
+    });
+  });
+});
+
+test("API paginates run listings with explicit sort order", async () => {
+  await withServer(async (baseUrl) => {
+    const trackResponse = await fetch(`${baseUrl}/tracks`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        title: "Run pagination track",
+        description: "Exercise run pagination",
+      }),
+    });
+    const trackPayload = (await trackResponse.json()) as { track: { id: string } };
+
+    const runIds: string[] = [];
+    for (const prompt of ["Run 1", "Run 2", "Run 3"]) {
+      const runResponse = await fetch(`${baseUrl}/runs`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          trackId: trackPayload.track.id,
+          prompt,
+        }),
+      });
+
+      assert.equal(runResponse.status, 201);
+      const runPayload = (await runResponse.json()) as { run: { id: string } };
+      runIds.push(runPayload.run.id);
+    }
+
+    const listResponse = await fetch(`${baseUrl}/runs?trackId=${trackPayload.track.id}&page=2&pageSize=1&sortBy=createdAt&sortOrder=asc`);
+    assert.equal(listResponse.status, 200);
+
+    const listPayload = (await listResponse.json()) as {
+      runs: Array<{ id: string }>;
+      meta: {
+        page: number;
+        pageSize: number;
+        sortBy: string;
+        sortOrder: string;
+        total: number;
+        totalPages: number;
+        hasNextPage: boolean;
+        hasPrevPage: boolean;
+      };
+    };
+
+    assert.deepEqual(listPayload.runs.map((run) => run.id), [runIds[1]]);
+    assert.deepEqual(listPayload.meta, {
+      page: 2,
+      pageSize: 1,
+      sortBy: "createdAt",
+      sortOrder: "asc",
+      total: 3,
+      totalPages: 3,
+      hasNextPage: true,
+      hasPrevPage: true,
+    });
+  });
+});
+
+test("API validates track updates and returns 404 for missing tracks", async () => {
+  await withServer(async (baseUrl) => {
+    const missingTrackResponse = await fetch(`${baseUrl}/tracks/missing`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ status: "review" }),
+    });
+    assert.equal(missingTrackResponse.status, 404);
+    const missingTrackPayload = (await missingTrackResponse.json()) as {
+      error: { code: string; message: string };
+    };
+    assert.equal(missingTrackPayload.error.code, "not_found");
+
+    const emptyBodyResponse = await fetch(`${baseUrl}/tracks/missing`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    assert.equal(emptyBodyResponse.status, 422);
+
+    const invalidStatusResponse = await fetch(`${baseUrl}/tracks/missing`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ status: "oops" }),
+    });
+    assert.equal(invalidStatusResponse.status, 422);
+
+    const invalidSpecStatusResponse = await fetch(`${baseUrl}/tracks/missing`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ specStatus: "oops" }),
+    });
+    assert.equal(invalidSpecStatusResponse.status, 422);
+
+    const invalidPlanStatusResponse = await fetch(`${baseUrl}/tracks/missing`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ planStatus: "oops" }),
+    });
+    assert.equal(invalidPlanStatusResponse.status, 422);
+  });
+});
+
+test("API returns structured validation and bad-request errors", async () => {
+  await withServer(async (baseUrl) => {
+    const invalidTrackResponse = await fetch(`${baseUrl}/tracks`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        title: "",
+        description: 123,
+        priority: "urgent",
+      }),
+    });
+    assert.equal(invalidTrackResponse.status, 422);
+    const invalidTrackPayload = (await invalidTrackResponse.json()) as {
+      error: { code: string; details: Array<{ field: string; message: string }> };
+    };
+    assert.equal(invalidTrackPayload.error.code, "validation_error");
+    assert.deepEqual(
+      invalidTrackPayload.error.details.map((detail) => detail.field),
+      ["title", "description", "priority"],
+    );
+
+    const invalidRunResponse = await fetch(`${baseUrl}/runs`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        trackId: "",
+        prompt: "",
+        profile: "",
+      }),
+    });
+    assert.equal(invalidRunResponse.status, 422);
+
+    const invalidResumeResponse = await fetch(`${baseUrl}/runs/run-1/resume`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ prompt: "" }),
+    });
+    assert.equal(invalidResumeResponse.status, 422);
+
+    const invalidTrackListResponse = await fetch(`${baseUrl}/tracks?priority=urgent&status=wat`);
+    assert.equal(invalidTrackListResponse.status, 422);
+
+    const invalidTrackPaginationResponse = await fetch(`${baseUrl}/tracks?page=0&pageSize=101&sortBy=nope&sortOrder=sideways`);
+    assert.equal(invalidTrackPaginationResponse.status, 422);
+
+    const invalidRunListResponse = await fetch(`${baseUrl}/runs?trackId=&status=wat`);
+    assert.equal(invalidRunListResponse.status, 422);
+
+    const invalidRunPaginationResponse = await fetch(`${baseUrl}/runs?page=abc&pageSize=0&sortBy=nope&sortOrder=sideways`);
+    assert.equal(invalidRunPaginationResponse.status, 422);
+
+    const malformedJsonResponse = await fetch(`${baseUrl}/tracks`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{",
+    });
+    assert.equal(malformedJsonResponse.status, 400);
+    const malformedJsonPayload = (await malformedJsonResponse.json()) as {
+      error: { code: string; message: string };
+    };
+    assert.equal(malformedJsonPayload.error.code, "bad_request");
+  });
+});
+
 test("API returns 404s for unknown tracks and runs", async () => {
   await withServer(async (baseUrl) => {
     const missingTrack = await fetch(`${baseUrl}/tracks/missing`);
     assert.equal(missingTrack.status, 404);
+    const missingTrackPayload = (await missingTrack.json()) as { error: { code: string } };
+    assert.equal(missingTrackPayload.error.code, "not_found");
 
     const missingRun = await fetch(`${baseUrl}/runs/missing/events`);
     assert.equal(missingRun.status, 404);
+    const missingRunPayload = (await missingRun.json()) as { error: { code: string } };
+    assert.equal(missingRunPayload.error.code, "not_found");
 
     const missingStream = await fetch(`${baseUrl}/runs/missing/events/stream`, {
       headers: { accept: "text/event-stream" },
     });
     assert.equal(missingStream.status, 404);
+    const missingStreamPayload = (await missingStream.json()) as { error: { code: string } };
+    assert.equal(missingStreamPayload.error.code, "not_found");
 
     const missingResume = await fetch(`${baseUrl}/runs/missing/resume`, {
       method: "POST",
@@ -303,10 +652,14 @@ test("API returns 404s for unknown tracks and runs", async () => {
       body: JSON.stringify({ prompt: "nope" }),
     });
     assert.equal(missingResume.status, 404);
+    const missingResumePayload = (await missingResume.json()) as { error: { code: string } };
+    assert.equal(missingResumePayload.error.code, "not_found");
 
     const missingCancel = await fetch(`${baseUrl}/runs/missing/cancel`, {
       method: "POST",
     });
     assert.equal(missingCancel.status, 404);
+    const missingCancelPayload = (await missingCancel.json()) as { error: { code: string } };
+    assert.equal(missingCancelPayload.error.code, "not_found");
   });
 });

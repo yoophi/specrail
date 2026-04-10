@@ -175,6 +175,10 @@ test("SpecRailService creates tracks, artifacts, runs, and execution events", as
   const persistedRun = await service.getRun(run.id);
   assert.deepEqual(persistedRun, cancelledRun);
 
+  const blockedTrack = await service.getTrack(track.id);
+  assert.equal(blockedTrack?.status, "blocked");
+  assert.equal(blockedTrack?.updatedAt, "2026-04-09T03:10:00.000Z");
+
   const events = await service.listRunEvents(run.id);
   assert.equal(events.length, 4);
   assert.deepEqual(
@@ -214,4 +218,419 @@ test("SpecRailService throws when starting a run for a missing track", async () 
   await assert.rejects(() => service.startRun({ trackId: "missing-track", prompt: "nope" }), /Track not found/);
   await assert.rejects(() => service.resumeRun({ runId: "missing-run", prompt: "nope" }), /Run not found/);
   await assert.rejects(() => service.cancelRun({ runId: "missing-run" }), /Run not found/);
+});
+
+test("SpecRailService applies explicit sorting and pagination for track and run listings", async () => {
+  const rootDir = await mkdtemp(path.join(os.tmpdir(), "specrail-service-listing-"));
+
+  const nowValues = [
+    "2026-04-09T01:00:00.000Z",
+    "2026-04-09T01:00:00.000Z",
+    "2026-04-09T01:00:01.000Z",
+    "2026-04-09T01:00:01.000Z",
+    "2026-04-09T01:00:02.000Z",
+    "2026-04-09T01:00:02.000Z",
+    "2026-04-09T01:00:03.000Z",
+    "2026-04-09T01:00:04.000Z",
+    "2026-04-09T01:00:05.000Z",
+    "2026-04-09T01:00:06.000Z",
+    "2026-04-09T01:00:07.000Z",
+    "2026-04-09T01:00:08.000Z",
+  ];
+
+  const service = new SpecRailService({
+    projectRepository: new FileProjectRepository(path.join(rootDir, "state")),
+    trackRepository: new FileTrackRepository(path.join(rootDir, "state")),
+    executionRepository: new FileExecutionRepository(path.join(rootDir, "state")),
+    eventStore: new JsonlEventStore(path.join(rootDir, "state")),
+    artifactWriter: { async write() {} },
+    executor: {
+      name: "codex",
+      async spawn(input) {
+        return {
+          sessionRef: `session:${input.executionId}`,
+          command: {
+            command: "codex",
+            args: ["exec", input.prompt],
+            cwd: input.workspacePath,
+            prompt: input.prompt,
+          },
+          events: [
+            {
+              id: `${input.executionId}:started`,
+              executionId: input.executionId,
+              type: "task_status_changed",
+              timestamp: "2026-04-09T02:00:00.000Z",
+              source: "codex",
+              summary: "Run started",
+              payload: { status: "running" },
+            },
+          ],
+        };
+      },
+      async resume() {
+        throw new Error("should not be called");
+      },
+      async cancel() {
+        throw new Error("should not be called");
+      },
+    },
+    defaultProject: {
+      id: "project-default",
+      name: "SpecRail",
+    },
+    workspaceRoot: path.join(rootDir, "workspaces"),
+    now: () => nowValues.shift() ?? "2026-04-09T01:00:05.000Z",
+    idGenerator: (() => {
+      const values = ["track-a", "track-b", "track-c", "run-a", "run-b", "run-c"];
+      return () => values.shift() ?? "extra";
+    })(),
+  });
+
+  const trackC = await service.createTrack({ title: "Charlie", description: "C" });
+  const trackA = await service.createTrack({ title: "Alpha", description: "A" });
+  const trackB = await service.createTrack({ title: "Bravo", description: "B" });
+
+  const pagedTrackResult = await service.listTracksPage({ page: 2, pageSize: 1, sortBy: "title", sortOrder: "asc" });
+  assert.deepEqual(pagedTrackResult.items.map((track) => track.id), [trackB.id]);
+  assert.deepEqual(pagedTrackResult.meta, {
+    total: 3,
+    totalPages: 3,
+    hasNextPage: true,
+    hasPrevPage: true,
+  });
+
+  const pagedTracks = await service.listTracks({ page: 2, pageSize: 1, sortBy: "title", sortOrder: "asc" });
+  assert.deepEqual(pagedTracks.map((track) => track.id), [trackB.id]);
+
+  const runA = await service.startRun({ trackId: trackC.id, prompt: "Run 1" });
+  const runB = await service.startRun({ trackId: trackC.id, prompt: "Run 2" });
+  const runC = await service.startRun({ trackId: trackC.id, prompt: "Run 3" });
+
+  const sortedRuns = await service.listRuns({
+    trackId: trackC.id,
+    sortBy: "createdAt",
+    sortOrder: "asc",
+  });
+  const pagedRunResult = await service.listRunsPage({
+    trackId: trackC.id,
+    page: 2,
+    pageSize: 1,
+    sortBy: "createdAt",
+    sortOrder: "asc",
+  });
+  assert.deepEqual(pagedRunResult.items.map((run) => run.id), [sortedRuns[1]?.id]);
+  assert.deepEqual(pagedRunResult.meta, {
+    total: 3,
+    totalPages: 3,
+    hasNextPage: true,
+    hasPrevPage: true,
+  });
+
+  const pagedRuns = await service.listRuns({
+    trackId: trackC.id,
+    page: 2,
+    pageSize: 1,
+    sortBy: "createdAt",
+    sortOrder: "asc",
+  });
+  assert.deepEqual(pagedRuns.map((run) => run.id), [sortedRuns[1]?.id]);
+  assert.equal(runA.status, "running");
+  assert.equal(runB.status, "running");
+  assert.equal(runC.status, "running");
+  assert.equal(trackA.title, "Alpha");
+});
+
+test("SpecRailService reconciles execution records from adapter terminal events and track status", async () => {
+  const rootDir = await mkdtemp(path.join(os.tmpdir(), "specrail-service-runtime-event-"));
+
+  const createService = (idSuffix: string) =>
+    new SpecRailService({
+      projectRepository: new FileProjectRepository(path.join(rootDir, `state-${idSuffix}`)),
+      trackRepository: new FileTrackRepository(path.join(rootDir, `state-${idSuffix}`)),
+      executionRepository: new FileExecutionRepository(path.join(rootDir, `state-${idSuffix}`)),
+      eventStore: new JsonlEventStore(path.join(rootDir, `state-${idSuffix}`)),
+      artifactWriter: { async write() {} },
+      executor: {
+        name: "codex",
+        async spawn(input) {
+          return {
+            sessionRef: `session:${input.executionId}`,
+            command: {
+              command: "codex",
+              args: ["exec", input.prompt],
+              cwd: input.workspacePath,
+              prompt: input.prompt,
+            },
+            events: [
+              {
+                id: `${input.executionId}:started`,
+                executionId: input.executionId,
+                type: "task_status_changed",
+                timestamp: "2026-04-09T04:00:00.000Z",
+                source: "codex",
+                summary: "Run started",
+                payload: { status: "running" },
+              },
+            ],
+          };
+        },
+        async resume() {
+          throw new Error("should not be called");
+        },
+        async cancel() {
+          throw new Error("should not be called");
+        },
+      },
+      defaultProject: {
+        id: "project-default",
+        name: "SpecRail",
+      },
+      workspaceRoot: path.join(rootDir, `workspaces-${idSuffix}`),
+      now: () => "2026-04-09T04:00:00.000Z",
+      idGenerator: (() => {
+        const values = [`track-runtime-${idSuffix}`, `run-runtime-${idSuffix}`];
+        return () => values.shift() ?? `extra-${idSuffix}`;
+      })(),
+    });
+
+  await Promise.all(
+    [
+      {
+        terminalStatus: "completed",
+        expectedTrackStatus: "review",
+        timestamp: "2026-04-09T04:03:00.000Z",
+        summary: "Completed Codex session session:run-run-runtime-completed",
+      },
+      {
+        terminalStatus: "failed",
+        expectedTrackStatus: "failed",
+        timestamp: "2026-04-09T04:05:00.000Z",
+        summary: "Failed Codex session session:run-run-runtime-failed",
+      },
+      {
+        terminalStatus: "cancelled",
+        expectedTrackStatus: "blocked",
+        timestamp: "2026-04-09T04:07:00.000Z",
+        summary: "Cancelled Codex session session:run-run-runtime-cancelled",
+      },
+    ].map(async ({ terminalStatus, expectedTrackStatus, timestamp, summary }) => {
+      const service = createService(terminalStatus);
+      const track = await service.createTrack({
+        title: `Runtime reconciliation ${terminalStatus}`,
+        description: "Keep execution records aligned with adapter events.",
+      });
+
+      const run = await service.startRun({
+        trackId: track.id,
+        prompt: "Start the work",
+      });
+
+      await service.recordExecutionEvent({
+        id: `${run.id}:${terminalStatus}`,
+        executionId: run.id,
+        type: "task_status_changed",
+        timestamp,
+        source: "codex",
+        summary,
+        payload: {
+          status: terminalStatus,
+          ...(terminalStatus === "failed" ? { exitCode: 1 } : { exitCode: 0 }),
+        },
+      });
+
+      const persistedRun = await service.getRun(run.id);
+      assert.equal(persistedRun?.status, terminalStatus);
+      assert.equal(persistedRun?.finishedAt, timestamp);
+      assert.deepEqual(persistedRun?.summary, {
+        eventCount: 2,
+        lastEventSummary: summary,
+        lastEventAt: timestamp,
+      });
+
+      const events = await service.listRunEvents(run.id);
+      assert.equal(events.length, 2);
+      assert.equal(events[1]?.summary, summary);
+
+      const persistedTrack = await service.getTrack(track.id);
+      assert.equal(persistedTrack?.status, expectedTrackStatus);
+      assert.equal(persistedTrack?.updatedAt, timestamp);
+    }),
+  );
+});
+
+test("SpecRailService updates track workflow and approval state", async () => {
+  const rootDir = await mkdtemp(path.join(os.tmpdir(), "specrail-service-update-track-"));
+
+  const service = new SpecRailService({
+    projectRepository: new FileProjectRepository(path.join(rootDir, "state")),
+    trackRepository: new FileTrackRepository(path.join(rootDir, "state")),
+    executionRepository: new FileExecutionRepository(path.join(rootDir, "state")),
+    eventStore: new JsonlEventStore(path.join(rootDir, "state")),
+    artifactWriter: { async write() {} },
+    executor: {
+      name: "codex",
+      async spawn() {
+        throw new Error("should not be called");
+      },
+      async resume() {
+        throw new Error("should not be called");
+      },
+      async cancel() {
+        throw new Error("should not be called");
+      },
+    },
+    defaultProject: {
+      id: "project-default",
+      name: "SpecRail",
+    },
+    workspaceRoot: path.join(rootDir, "workspaces"),
+    now: (() => {
+      const values = ["2026-04-09T04:00:00.000Z", "2026-04-09T04:05:00.000Z"];
+      return () => values.shift() ?? "2026-04-09T04:05:00.000Z";
+    })(),
+    idGenerator: () => "track-update",
+  });
+
+  const track = await service.createTrack({
+    title: "Approval workflow",
+    description: "Update track workflow state through the service.",
+  });
+
+  const updated = await service.updateTrack({
+    trackId: track.id,
+    status: "review",
+    specStatus: "approved",
+    planStatus: "pending",
+  });
+
+  assert.equal(updated.status, "review");
+  assert.equal(updated.specStatus, "approved");
+  assert.equal(updated.planStatus, "pending");
+  assert.equal(updated.updatedAt, "2026-04-09T04:05:00.000Z");
+
+  const persisted = await service.getTrack(track.id);
+  assert.deepEqual(persisted, updated);
+
+  await assert.rejects(
+    () => service.updateTrack({ trackId: "missing-track", status: "blocked" }),
+    /Track not found/,
+  );
+});
+
+test("SpecRailService lists tracks and runs with basic filters", async () => {
+  const rootDir = await mkdtemp(path.join(os.tmpdir(), "specrail-service-listing-"));
+
+  const service = new SpecRailService({
+    projectRepository: new FileProjectRepository(path.join(rootDir, "state")),
+    trackRepository: new FileTrackRepository(path.join(rootDir, "state")),
+    executionRepository: new FileExecutionRepository(path.join(rootDir, "state")),
+    eventStore: new JsonlEventStore(path.join(rootDir, "state")),
+    artifactWriter: { async write() {} },
+    executor: {
+      name: "codex",
+      async spawn(input) {
+        return {
+          sessionRef: `session:${input.executionId}`,
+          command: {
+            command: "codex",
+            args: ["exec", input.prompt],
+            cwd: input.workspacePath,
+            prompt: input.prompt,
+          },
+          events: [
+            {
+              id: `${input.executionId}:started`,
+              executionId: input.executionId,
+              type: "task_status_changed",
+              timestamp: "2026-04-09T05:10:00.000Z",
+              source: "codex",
+              summary: "Run started",
+              payload: { status: "running" },
+            },
+          ],
+        };
+      },
+      async resume() {
+        throw new Error("should not be called");
+      },
+      async cancel() {
+        throw new Error("should not be called");
+      },
+    },
+    defaultProject: {
+      id: "project-default",
+      name: "SpecRail",
+    },
+    workspaceRoot: path.join(rootDir, "workspaces"),
+    now: (() => {
+      const values = [
+        "2026-04-09T05:00:00.000Z",
+        "2026-04-09T05:00:00.000Z",
+        "2026-04-09T05:05:00.000Z",
+        "2026-04-09T05:05:00.000Z",
+        "2026-04-09T05:10:00.000Z",
+        "2026-04-09T05:15:00.000Z",
+      ];
+      return () => values.shift() ?? "2026-04-09T05:15:00.000Z";
+    })(),
+    idGenerator: (() => {
+      const values = ["track-one", "track-two", "run-one", "run-two"];
+      return () => values.shift() ?? "extra";
+    })(),
+  });
+
+  const trackOne = await service.createTrack({
+    title: "High priority track",
+    description: "Track one",
+    priority: "high",
+  });
+  const trackTwo = await service.createTrack({
+    title: "Low priority track",
+    description: "Track two",
+    priority: "low",
+  });
+
+  await service.updateTrack({ trackId: trackOne.id, status: "review" });
+
+  const runOne = await service.startRun({ trackId: trackOne.id, prompt: "Run one" });
+  const runTwo = await service.startRun({ trackId: trackTwo.id, prompt: "Run two" });
+
+  await service.recordExecutionEvent({
+    id: `${runTwo.id}:completed`,
+    executionId: runTwo.id,
+    type: "task_status_changed",
+    timestamp: "2026-04-09T05:20:00.000Z",
+    source: "codex",
+    summary: "Run completed",
+    payload: { status: "completed" },
+  });
+
+  const tracks = await service.listTracks();
+  assert.deepEqual(
+    tracks.map((track) => track.id),
+    [trackTwo.id, trackOne.id],
+  );
+  assert.deepEqual(
+    (await service.listTracks({ priority: "low" })).map((track) => track.id),
+    [trackTwo.id],
+  );
+  assert.deepEqual(
+    (await service.listTracks({ status: "review" })).map((track) => track.id),
+    [trackTwo.id, trackOne.id],
+  );
+
+  const runs = await service.listRuns();
+  assert.deepEqual(
+    runs.map((run) => run.id),
+    [runTwo.id, runOne.id],
+  );
+  assert.deepEqual(
+    (await service.listRuns({ trackId: trackOne.id })).map((run) => run.id),
+    [runOne.id],
+  );
+  assert.deepEqual(
+    (await service.listRuns({ status: "completed" })).map((run) => run.id),
+    [runTwo.id],
+  );
 });

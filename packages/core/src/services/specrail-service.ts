@@ -10,7 +10,16 @@ import {
   type SpecDocument,
   type TaskDocument,
 } from "../domain/artifacts.js";
-import type { Execution, ExecutionEvent, Project, Track } from "../domain/types.js";
+import type {
+  ApprovalStatus,
+  Execution,
+  ExecutionEvent,
+  ExecutionStatus,
+  Project,
+  Track,
+  TrackStatus,
+} from "../domain/types.js";
+import { NotFoundError } from "../errors.js";
 import type { EventStore, ExecutionRepository, ProjectRepository, TrackRepository } from "./ports.js";
 
 export interface TrackArtifactWriterInput {
@@ -85,6 +94,13 @@ export interface StartRunInput {
   profile?: string;
 }
 
+export interface UpdateTrackInput {
+  trackId: string;
+  status?: TrackStatus;
+  specStatus?: ApprovalStatus;
+  planStatus?: ApprovalStatus;
+}
+
 export interface ResumeRunInput {
   runId: string;
   prompt: string;
@@ -94,6 +110,38 @@ export interface CancelRunInput {
   runId: string;
 }
 
+export type SortOrder = "asc" | "desc";
+
+export interface ListTracksInput {
+  status?: TrackStatus;
+  priority?: Track["priority"];
+  page?: number;
+  pageSize?: number;
+  sortBy?: "updatedAt" | "createdAt" | "title" | "priority" | "status";
+  sortOrder?: SortOrder;
+}
+
+export interface ListRunsInput {
+  trackId?: string;
+  status?: ExecutionStatus;
+  page?: number;
+  pageSize?: number;
+  sortBy?: "createdAt" | "startedAt" | "finishedAt" | "status";
+  sortOrder?: SortOrder;
+}
+
+export interface ListPageMeta {
+  total: number;
+  totalPages: number;
+  hasNextPage: boolean;
+  hasPrevPage: boolean;
+}
+
+export interface ListPageResult<T> {
+  items: T[];
+  meta: ListPageMeta;
+}
+
 function buildExecutionSummary(events: ExecutionEvent[]): Execution["summary"] {
   const lastEvent = events.at(-1);
 
@@ -101,6 +149,88 @@ function buildExecutionSummary(events: ExecutionEvent[]): Execution["summary"] {
     eventCount: events.length,
     lastEventSummary: lastEvent?.summary,
     lastEventAt: lastEvent?.timestamp,
+  };
+}
+
+function readExecutionStatus(event: ExecutionEvent): ExecutionStatus | null {
+  if (event.type !== "task_status_changed") {
+    return null;
+  }
+
+  const status = event.payload?.status;
+  if (
+    status === "created" ||
+    status === "queued" ||
+    status === "running" ||
+    status === "waiting_approval" ||
+    status === "completed" ||
+    status === "failed" ||
+    status === "cancelled"
+  ) {
+    return status;
+  }
+
+  return null;
+}
+
+function buildExecutionSnapshot(execution: Execution, events: ExecutionEvent[]): Execution {
+  const derivedStatus = events.reduce<ExecutionStatus>(
+    (status, event) => readExecutionStatus(event) ?? status,
+    execution.status,
+  );
+  const lastStatusEvent = [...events].reverse().find((event) => readExecutionStatus(event) !== null);
+  const isTerminal = derivedStatus === "completed" || derivedStatus === "failed" || derivedStatus === "cancelled";
+
+  return {
+    ...execution,
+    status: derivedStatus,
+    summary: buildExecutionSummary(events),
+    startedAt:
+      execution.startedAt ??
+      (derivedStatus === "running" || derivedStatus === "waiting_approval" || isTerminal
+        ? execution.createdAt
+        : undefined),
+    finishedAt: isTerminal ? (lastStatusEvent?.timestamp ?? execution.finishedAt ?? execution.createdAt) : undefined,
+  };
+}
+
+function mapTrackStatusFromExecution(status: ExecutionStatus): TrackStatus | null {
+  switch (status) {
+    case "completed":
+      return "review";
+    case "failed":
+      return "failed";
+    case "cancelled":
+      return "blocked";
+    default:
+      return null;
+  }
+}
+
+function compareValues(left: string | undefined, right: string | undefined, sortOrder: SortOrder): number {
+  const leftValue = left ?? "";
+  const rightValue = right ?? "";
+  const compared = leftValue.localeCompare(rightValue);
+  return sortOrder === "asc" ? compared : -compared;
+}
+
+function paginateItems<T>(items: T[], page: number, pageSize: number): T[] {
+  const start = (page - 1) * pageSize;
+  return items.slice(start, start + pageSize);
+}
+
+function buildListPageResult<T>(items: T[], page: number, pageSize: number): ListPageResult<T> {
+  const total = items.length;
+  const totalPages = total === 0 ? 0 : Math.ceil(total / pageSize);
+
+  return {
+    items: paginateItems(items, page, pageSize),
+    meta: {
+      total,
+      totalPages,
+      hasNextPage: page < totalPages,
+      hasPrevPage: page > 1 && totalPages > 0,
+    },
   };
 }
 
@@ -145,11 +275,69 @@ export class SpecRailService {
     return this.dependencies.trackRepository.getById(trackId);
   }
 
+  async listTracks(input: ListTracksInput = {}): Promise<Track[]> {
+    const result = await this.listTracksPage(input);
+    return result.items;
+  }
+
+  async listTracksPage(input: ListTracksInput = {}): Promise<ListPageResult<Track>> {
+    const tracks = await this.dependencies.trackRepository.list();
+    const page = input.page ?? 1;
+    const pageSize = input.pageSize ?? 20;
+    const sortBy = input.sortBy ?? "updatedAt";
+    const sortOrder = input.sortOrder ?? "desc";
+
+    const sorted = tracks
+      .filter((track) => (input.status ? track.status === input.status : true))
+      .filter((track) => (input.priority ? track.priority === input.priority : true))
+      .sort((left, right) => {
+        const primary = (() => {
+          switch (sortBy) {
+            case "createdAt":
+              return compareValues(left.createdAt, right.createdAt, sortOrder);
+            case "title":
+              return compareValues(left.title, right.title, sortOrder);
+            case "priority":
+              return compareValues(left.priority, right.priority, sortOrder);
+            case "status":
+              return compareValues(left.status, right.status, sortOrder);
+            case "updatedAt":
+            default:
+              return compareValues(left.updatedAt, right.updatedAt, sortOrder);
+          }
+        })();
+
+        return primary || compareValues(left.createdAt, right.createdAt, "desc") || compareValues(left.id, right.id, "desc");
+      });
+
+    return buildListPageResult(sorted, page, pageSize);
+  }
+
+  async updateTrack(input: UpdateTrackInput): Promise<Track> {
+    const track = await this.dependencies.trackRepository.getById(input.trackId);
+
+    if (!track) {
+      throw new NotFoundError(`Track not found: ${input.trackId}`);
+    }
+
+    const nextTrack: Track = {
+      ...track,
+      status: input.status ?? track.status,
+      specStatus: input.specStatus ?? track.specStatus,
+      planStatus: input.planStatus ?? track.planStatus,
+      updatedAt: this.now(),
+    };
+
+    await this.dependencies.trackRepository.update(nextTrack);
+
+    return nextTrack;
+  }
+
   async startRun(input: StartRunInput): Promise<Execution> {
     const track = await this.dependencies.trackRepository.getById(input.trackId);
 
     if (!track) {
-      throw new Error(`Track not found: ${input.trackId}`);
+      throw new NotFoundError(`Track not found: ${input.trackId}`);
     }
 
     const executionId = `run-${this.idGenerator()}`;
@@ -164,7 +352,7 @@ export class SpecRailService {
       profile: input.profile ?? "default",
     });
 
-    const execution: Execution = {
+    const initialExecution: Execution = {
       id: executionId,
       trackId: track.id,
       backend: this.dependencies.executor.name,
@@ -173,17 +361,23 @@ export class SpecRailService {
       branchName: `specrail/${executionId}`,
       sessionRef: launch.sessionRef,
       command: launch.command,
-      summary: buildExecutionSummary(launch.events),
       status: "running",
       createdAt,
       startedAt: createdAt,
     };
 
-    await this.dependencies.executionRepository.create(execution);
+    await this.dependencies.executionRepository.create(initialExecution);
 
     for (const event of launch.events) {
       await this.dependencies.eventStore.append(event);
     }
+
+    const execution = buildExecutionSnapshot(
+      initialExecution,
+      await this.dependencies.eventStore.listByExecution(executionId),
+    );
+    await this.dependencies.executionRepository.update(execution);
+    await this.reconcileTrackStatusFromRun(track.id, execution);
 
     return execution;
   }
@@ -203,13 +397,12 @@ export class SpecRailService {
       profile: execution.profile,
     });
 
-    const nextEvents = [...(await this.dependencies.eventStore.listByExecution(execution.id)), ...launch.events];
     const resumedExecution: Execution = {
       ...execution,
       command: launch.command,
-      summary: buildExecutionSummary(nextEvents),
       status: "running",
       startedAt: execution.startedAt ?? this.now(),
+      finishedAt: undefined,
     };
 
     await this.dependencies.executionRepository.update(resumedExecution);
@@ -218,7 +411,14 @@ export class SpecRailService {
       await this.dependencies.eventStore.append(event);
     }
 
-    return resumedExecution;
+    const reconciledExecution = buildExecutionSnapshot(
+      resumedExecution,
+      await this.dependencies.eventStore.listByExecution(execution.id),
+    );
+    await this.dependencies.executionRepository.update(reconciledExecution);
+    await this.reconcileTrackStatusFromRun(reconciledExecution.trackId, reconciledExecution);
+
+    return reconciledExecution;
   }
 
   async cancelRun(input: CancelRunInput): Promise<Execution> {
@@ -235,16 +435,14 @@ export class SpecRailService {
       profile: execution.profile,
     });
 
-    const nextEvents = [...(await this.dependencies.eventStore.listByExecution(execution.id)), cancellationEvent];
-    const cancelledExecution: Execution = {
-      ...execution,
-      summary: buildExecutionSummary(nextEvents),
-      status: "cancelled",
-      finishedAt: this.now(),
-    };
-
-    await this.dependencies.executionRepository.update(cancelledExecution);
     await this.dependencies.eventStore.append(cancellationEvent);
+
+    const cancelledExecution = buildExecutionSnapshot(
+      execution,
+      await this.dependencies.eventStore.listByExecution(execution.id),
+    );
+    await this.dependencies.executionRepository.update(cancelledExecution);
+    await this.reconcileTrackStatusFromRun(cancelledExecution.trackId, cancelledExecution);
 
     return cancelledExecution;
   }
@@ -253,15 +451,85 @@ export class SpecRailService {
     return this.dependencies.executionRepository.getById(runId);
   }
 
+  async listRuns(input: ListRunsInput = {}): Promise<Execution[]> {
+    const result = await this.listRunsPage(input);
+    return result.items;
+  }
+
+  async listRunsPage(input: ListRunsInput = {}): Promise<ListPageResult<Execution>> {
+    const executions = await this.dependencies.executionRepository.list();
+    const page = input.page ?? 1;
+    const pageSize = input.pageSize ?? 20;
+    const sortBy = input.sortBy ?? "createdAt";
+    const sortOrder = input.sortOrder ?? "desc";
+
+    const sorted = executions
+      .filter((execution) => (input.trackId ? execution.trackId === input.trackId : true))
+      .filter((execution) => (input.status ? execution.status === input.status : true))
+      .sort((left, right) => {
+        const primary = (() => {
+          switch (sortBy) {
+            case "startedAt":
+              return compareValues(left.startedAt, right.startedAt, sortOrder);
+            case "finishedAt":
+              return compareValues(left.finishedAt, right.finishedAt, sortOrder);
+            case "status":
+              return compareValues(left.status, right.status, sortOrder);
+            case "createdAt":
+            default:
+              return compareValues(left.createdAt, right.createdAt, sortOrder);
+          }
+        })();
+
+        return primary || compareValues(left.startedAt, right.startedAt, "desc") || compareValues(left.id, right.id, "desc");
+      });
+
+    return buildListPageResult(sorted, page, pageSize);
+  }
+
   listRunEvents(runId: string): Promise<ExecutionEvent[]> {
     return this.dependencies.eventStore.listByExecution(runId);
+  }
+
+  async recordExecutionEvent(event: ExecutionEvent): Promise<void> {
+    await this.dependencies.eventStore.append(event);
+
+    const execution = await this.dependencies.executionRepository.getById(event.executionId);
+    if (!execution) {
+      return;
+    }
+
+    const reconciledExecution = buildExecutionSnapshot(
+      execution,
+      await this.dependencies.eventStore.listByExecution(event.executionId),
+    );
+    await this.dependencies.executionRepository.update(reconciledExecution);
+    await this.reconcileTrackStatusFromRun(reconciledExecution.trackId, reconciledExecution);
+  }
+
+  private async reconcileTrackStatusFromRun(trackId: string, execution: Execution): Promise<void> {
+    const nextStatus = mapTrackStatusFromExecution(execution.status);
+    if (!nextStatus) {
+      return;
+    }
+
+    const track = await this.dependencies.trackRepository.getById(trackId);
+    if (!track || track.status === nextStatus) {
+      return;
+    }
+
+    await this.dependencies.trackRepository.update({
+      ...track,
+      status: nextStatus,
+      updatedAt: execution.finishedAt ?? this.now(),
+    });
   }
 
   private async requireRun(runId: string): Promise<Execution> {
     const execution = await this.dependencies.executionRepository.getById(runId);
 
     if (!execution) {
-      throw new Error(`Run not found: ${runId}`);
+      throw new NotFoundError(`Run not found: ${runId}`);
     }
 
     return execution;

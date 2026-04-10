@@ -1,22 +1,30 @@
-import { readFile } from "node:fs/promises";
+import { watch } from "node:fs";
+import { open, readFile, stat } from "node:fs/promises";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { CodexAdapterStub } from "@specrail/adapters";
+import { CodexAdapter } from "@specrail/adapters";
 import { getTrackArtifactPaths, loadConfig, materializeTrackArtifacts } from "@specrail/config";
 import {
+  APPROVAL_STATUSES,
   FileExecutionRepository,
   FileProjectRepository,
   FileTrackRepository,
   JsonlEventStore,
+  NotFoundError,
+  getStatePaths,
   SpecRailService,
+  TRACK_STATUSES,
   type ExecutionEvent,
+  type ApprovalStatus,
   type SpecRailServiceDependencies,
+  type TrackStatus,
 } from "@specrail/core";
 
 interface ApiDeps {
   artifactRoot: string;
+  eventLogDir: string;
   service: SpecRailService;
 }
 
@@ -32,13 +40,72 @@ interface RunRequestBody {
   profile?: string;
 }
 
+interface UpdateTrackRequestBody {
+  status?: TrackStatus;
+  specStatus?: ApprovalStatus;
+  planStatus?: ApprovalStatus;
+}
+
 interface ResumeRunRequestBody {
   prompt: string;
 }
 
+interface TrackListQuery {
+  status?: TrackStatus;
+  priority?: TrackRequestBody["priority"];
+  page?: number;
+  pageSize?: number;
+  sortBy?: "updatedAt" | "createdAt" | "title" | "priority" | "status";
+  sortOrder?: "asc" | "desc";
+}
+
+interface RunListQuery {
+  trackId?: string;
+  status?: "created" | "queued" | "running" | "waiting_approval" | "completed" | "failed" | "cancelled";
+  page?: number;
+  pageSize?: number;
+  sortBy?: "createdAt" | "startedAt" | "finishedAt" | "status";
+  sortOrder?: "asc" | "desc";
+}
+
+interface ListMeta {
+  page: number;
+  pageSize: number;
+  sortBy: string;
+  sortOrder: "asc" | "desc";
+  total: number;
+  totalPages: number;
+  hasNextPage: boolean;
+  hasPrevPage: boolean;
+}
+
 interface DefaultDependencies {
   artifactRoot: string;
+  eventLogDir: string;
   serviceDependencies: SpecRailServiceDependencies;
+}
+
+interface ApiErrorDetail {
+  field: string;
+  message: string;
+}
+
+class BadRequestError extends Error {
+  readonly statusCode = 400;
+  readonly code = "bad_request";
+}
+
+class RequestValidationError extends Error {
+  readonly statusCode = 422;
+  readonly code = "validation_error";
+
+  constructor(
+    message: string,
+    readonly details: ApiErrorDetail[],
+  ) {
+    super(message);
+    this.name = "RequestValidationError";
+  }
 }
 
 function createDependencies(dataDir: string): DefaultDependencies {
@@ -48,38 +115,59 @@ function createDependencies(dataDir: string): DefaultDependencies {
   const sessionsDir = path.join(dataDir, "sessions");
   const templateDir = path.resolve(process.cwd(), ".specrail-template");
 
+  const eventStore = new JsonlEventStore(stateDir);
+  const projectRepository = new FileProjectRepository(stateDir);
+  const trackRepository = new FileTrackRepository(stateDir);
+  const executionRepository = new FileExecutionRepository(stateDir);
+  let service: SpecRailService | null = null;
+
+  const serviceDependencies: SpecRailServiceDependencies = {
+    projectRepository,
+    trackRepository,
+    executionRepository,
+    eventStore,
+    artifactWriter: {
+      async write(input) {
+        await materializeTrackArtifacts({
+          rootDir: artifactRoot,
+          templateDir,
+          trackId: input.track.id,
+          projectName: input.project.name,
+          trackTitle: input.track.title,
+          trackDescription: input.track.description,
+          specContent: input.specContent,
+          planContent: input.planContent,
+          tasksContent: input.tasksContent,
+        });
+      },
+    },
+    executor: new CodexAdapter({
+      sessionsDir,
+      onEvent: async (event) => {
+        if (service) {
+          await service.recordExecutionEvent(event);
+          return;
+        }
+
+        await eventStore.append(event);
+      },
+    }),
+    defaultProject: {
+      id: "project-default",
+      name: "SpecRail",
+      repoUrl: "https://github.com/yoophi-a/specrail",
+      localRepoPath: process.cwd(),
+      defaultWorkflowPolicy: "artifact-first-mvp",
+    },
+    workspaceRoot,
+  };
+
+  service = new SpecRailService(serviceDependencies);
+
   return {
     artifactRoot,
-    serviceDependencies: {
-      projectRepository: new FileProjectRepository(stateDir),
-      trackRepository: new FileTrackRepository(stateDir),
-      executionRepository: new FileExecutionRepository(stateDir),
-      eventStore: new JsonlEventStore(stateDir),
-      artifactWriter: {
-        async write(input) {
-          await materializeTrackArtifacts({
-            rootDir: artifactRoot,
-            templateDir,
-            trackId: input.track.id,
-            projectName: input.project.name,
-            trackTitle: input.track.title,
-            trackDescription: input.track.description,
-            specContent: input.specContent,
-            planContent: input.planContent,
-            tasksContent: input.tasksContent,
-          });
-        },
-      },
-      executor: new CodexAdapterStub({ sessionsDir }),
-      defaultProject: {
-        id: "project-default",
-        name: "SpecRail",
-        repoUrl: "https://github.com/yoophi-a/specrail",
-        localRepoPath: process.cwd(),
-        defaultWorkflowPolicy: "artifact-first-mvp",
-      },
-      workspaceRoot,
-    },
+    eventLogDir: getStatePaths(stateDir).eventsDir,
+    serviceDependencies,
   };
 }
 
@@ -91,12 +179,33 @@ async function readJson<T>(request: IncomingMessage): Promise<T> {
   }
 
   const raw = Buffer.concat(chunks).toString("utf8");
-  return (raw ? JSON.parse(raw) : {}) as T;
+
+  try {
+    return (raw ? JSON.parse(raw) : {}) as T;
+  } catch {
+    throw new BadRequestError("request body must be valid JSON");
+  }
 }
 
 function sendJson(response: ServerResponse, statusCode: number, body: unknown): void {
   response.writeHead(statusCode, { "content-type": "application/json; charset=utf-8" });
   response.end(`${JSON.stringify(body, null, 2)}\n`);
+}
+
+function sendError(
+  response: ServerResponse,
+  statusCode: number,
+  code: string,
+  message: string,
+  details?: ApiErrorDetail[],
+): void {
+  sendJson(response, statusCode, {
+    error: {
+      code,
+      message,
+      ...(details ? { details } : {}),
+    },
+  });
 }
 
 function getPathSegments(request: IncomingMessage): string[] {
@@ -106,14 +215,218 @@ function getPathSegments(request: IncomingMessage): string[] {
     .filter(Boolean);
 }
 
+function getSearchParams(request: IncomingMessage): URLSearchParams {
+  return new URL(request.url ?? "/", "http://localhost").searchParams;
+}
+
 function writeSseEvent(response: ServerResponse, event: ExecutionEvent): void {
   response.write(`event: execution-event\n`);
   response.write(`data: ${JSON.stringify(event)}\n\n`);
 }
 
+function isTrackStatus(value: unknown): value is TrackStatus {
+  return typeof value === "string" && TRACK_STATUSES.includes(value as TrackStatus);
+}
+
+function isApprovalStatus(value: unknown): value is ApprovalStatus {
+  return typeof value === "string" && APPROVAL_STATUSES.includes(value as ApprovalStatus);
+}
+
+function parsePositiveInteger(value: string | null): number | undefined {
+  if (value === null) {
+    return undefined;
+  }
+
+  if (!/^\d+$/.test(value)) {
+    return Number.NaN;
+  }
+
+  return Number.parseInt(value, 10);
+}
+
+function buildListMeta(
+  query: { page?: number; pageSize?: number; sortBy?: string; sortOrder?: "asc" | "desc" },
+  defaults: {
+    sortBy: string;
+    sortOrder: "asc" | "desc";
+  },
+  pagination: Pick<ListMeta, "total" | "totalPages" | "hasNextPage" | "hasPrevPage">,
+): ListMeta {
+  return {
+    page: query.page ?? 1,
+    pageSize: query.pageSize ?? 20,
+    sortBy: query.sortBy ?? defaults.sortBy,
+    sortOrder: query.sortOrder ?? defaults.sortOrder,
+    ...pagination,
+  };
+}
+
+function getNonEmptyStringDetail(field: string, value: unknown): ApiErrorDetail | null {
+  if (typeof value !== "string") {
+    return { field, message: "must be a string" };
+  }
+
+  if (!value.trim()) {
+    return { field, message: "must not be empty" };
+  }
+
+  return null;
+}
+
+function assertValidTrackCreateBody(body: TrackRequestBody): void {
+  const details: ApiErrorDetail[] = [];
+
+  const titleDetail = getNonEmptyStringDetail("title", body.title);
+  if (titleDetail) {
+    details.push(titleDetail);
+  } else if (body.title.trim().length > 120) {
+    details.push({ field: "title", message: "must be 120 characters or fewer" });
+  }
+
+  const descriptionDetail = getNonEmptyStringDetail("description", body.description);
+  if (descriptionDetail) {
+    details.push(descriptionDetail);
+  } else if (body.description.trim().length > 4000) {
+    details.push({ field: "description", message: "must be 4000 characters or fewer" });
+  }
+
+  if (body.priority !== undefined && !["low", "medium", "high"].includes(body.priority)) {
+    details.push({ field: "priority", message: "must be one of low, medium, high" });
+  }
+
+  if (details.length > 0) {
+    throw new RequestValidationError("request validation failed", details);
+  }
+}
+
+function assertValidTrackUpdateBody(body: UpdateTrackRequestBody): void {
+  const details: ApiErrorDetail[] = [];
+
+  if (body.status === undefined && body.specStatus === undefined && body.planStatus === undefined) {
+    details.push({ field: "body", message: "at least one of status, specStatus, or planStatus is required" });
+  }
+
+  if (body.status !== undefined && !isTrackStatus(body.status)) {
+    details.push({ field: "status", message: "must be a valid track status" });
+  }
+
+  if (body.specStatus !== undefined && !isApprovalStatus(body.specStatus)) {
+    details.push({ field: "specStatus", message: "must be a valid approval status" });
+  }
+
+  if (body.planStatus !== undefined && !isApprovalStatus(body.planStatus)) {
+    details.push({ field: "planStatus", message: "must be a valid approval status" });
+  }
+
+  if (details.length > 0) {
+    throw new RequestValidationError("request validation failed", details);
+  }
+}
+
+function assertValidRunCreateBody(body: RunRequestBody): void {
+  const details: ApiErrorDetail[] = [];
+
+  const trackIdDetail = getNonEmptyStringDetail("trackId", body.trackId);
+  if (trackIdDetail) {
+    details.push(trackIdDetail);
+  }
+
+  const promptDetail = getNonEmptyStringDetail("prompt", body.prompt);
+  if (promptDetail) {
+    details.push(promptDetail);
+  }
+
+  if (body.profile !== undefined) {
+    const profileDetail = getNonEmptyStringDetail("profile", body.profile);
+    if (profileDetail) {
+      details.push(profileDetail);
+    }
+  }
+
+  if (details.length > 0) {
+    throw new RequestValidationError("request validation failed", details);
+  }
+}
+
+function assertValidResumeRunBody(body: ResumeRunRequestBody): void {
+  const promptDetail = getNonEmptyStringDetail("prompt", body.prompt);
+
+  if (promptDetail) {
+    throw new RequestValidationError("request validation failed", [promptDetail]);
+  }
+}
+
+function assertValidTrackListQuery(query: TrackListQuery): void {
+  const details: ApiErrorDetail[] = [];
+
+  if (query.status !== undefined && !isTrackStatus(query.status)) {
+    details.push({ field: "status", message: "must be a valid track status" });
+  }
+
+  if (query.priority !== undefined && !["low", "medium", "high"].includes(query.priority)) {
+    details.push({ field: "priority", message: "must be one of low, medium, high" });
+  }
+
+  if (query.page !== undefined && (!Number.isInteger(query.page) || query.page < 1)) {
+    details.push({ field: "page", message: "must be an integer greater than or equal to 1" });
+  }
+
+  if (query.pageSize !== undefined && (!Number.isInteger(query.pageSize) || query.pageSize < 1 || query.pageSize > 100)) {
+    details.push({ field: "pageSize", message: "must be an integer between 1 and 100" });
+  }
+
+  if (query.sortBy !== undefined && !["updatedAt", "createdAt", "title", "priority", "status"].includes(query.sortBy)) {
+    details.push({ field: "sortBy", message: "must be one of updatedAt, createdAt, title, priority, status" });
+  }
+
+  if (query.sortOrder !== undefined && !["asc", "desc"].includes(query.sortOrder)) {
+    details.push({ field: "sortOrder", message: "must be one of asc, desc" });
+  }
+
+  if (details.length > 0) {
+    throw new RequestValidationError("request validation failed", details);
+  }
+}
+
+function assertValidRunListQuery(query: RunListQuery): void {
+  const details: ApiErrorDetail[] = [];
+
+  if (query.trackId !== undefined && !query.trackId.trim()) {
+    details.push({ field: "trackId", message: "must not be empty" });
+  }
+
+  if (
+    query.status !== undefined &&
+    !["created", "queued", "running", "waiting_approval", "completed", "failed", "cancelled"].includes(query.status)
+  ) {
+    details.push({ field: "status", message: "must be a valid run status" });
+  }
+
+  if (query.page !== undefined && (!Number.isInteger(query.page) || query.page < 1)) {
+    details.push({ field: "page", message: "must be an integer greater than or equal to 1" });
+  }
+
+  if (query.pageSize !== undefined && (!Number.isInteger(query.pageSize) || query.pageSize < 1 || query.pageSize > 100)) {
+    details.push({ field: "pageSize", message: "must be an integer between 1 and 100" });
+  }
+
+  if (query.sortBy !== undefined && !["createdAt", "startedAt", "finishedAt", "status"].includes(query.sortBy)) {
+    details.push({ field: "sortBy", message: "must be one of createdAt, startedAt, finishedAt, status" });
+  }
+
+  if (query.sortOrder !== undefined && !["asc", "desc"].includes(query.sortOrder)) {
+    details.push({ field: "sortOrder", message: "must be one of asc, desc" });
+  }
+
+  if (details.length > 0) {
+    throw new RequestValidationError("request validation failed", details);
+  }
+}
+
 async function streamRunEvents(
   response: ServerResponse,
   service: SpecRailService,
+  eventLogDir: string,
   runId: string,
 ): Promise<void> {
   response.writeHead(200, {
@@ -123,17 +436,68 @@ async function streamRunEvents(
   });
 
   let closed = false;
-  let sentCount = 0;
+  let offset = 0;
+  let pendingLine = "";
+  const eventLogPath = path.join(eventLogDir, `${runId}.jsonl`);
 
-  const flushEvents = async (): Promise<void> => {
-    const events = await service.listRunEvents(runId);
-    const nextEvents = events.slice(sentCount);
+  const flushAppendedEvents = async (): Promise<void> => {
+    const fileStat = await stat(eventLogPath).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") {
+        return null;
+      }
 
-    for (const event of nextEvents) {
-      writeSseEvent(response, event);
-      sentCount += 1;
+      throw error;
+    });
+
+    if (!fileStat || fileStat.size <= offset) {
+      return;
+    }
+
+    const handle = await open(eventLogPath, "r");
+
+    try {
+      const chunkLength = fileStat.size - offset;
+      const buffer = Buffer.alloc(chunkLength);
+      const { bytesRead } = await handle.read(buffer, 0, chunkLength, offset);
+      offset += bytesRead;
+
+      pendingLine += buffer.subarray(0, bytesRead).toString("utf8");
+      const lines = pendingLine.split("\n");
+      pendingLine = lines.pop() ?? "";
+
+      for (const line of lines) {
+        if (!line.trim()) {
+          continue;
+        }
+
+        writeSseEvent(response, JSON.parse(line) as ExecutionEvent);
+      }
+    } finally {
+      await handle.close();
     }
   };
+
+  const initialEvents = await service.listRunEvents(runId);
+  for (const event of initialEvents) {
+    writeSseEvent(response, event);
+  }
+
+  offset = (await stat(eventLogPath).catch(() => null))?.size ?? 0;
+  response.write(`: connected\n\n`);
+
+  const watcher = watch(eventLogDir, (_eventType, filename) => {
+    if (closed || filename !== `${runId}.jsonl`) {
+      return;
+    }
+
+    void flushAppendedEvents().catch(() => {
+      close();
+    });
+  });
+
+  const heartbeat = setInterval(() => {
+    response.write(`: keep-alive\n\n`);
+  }, 15000);
 
   const close = (): void => {
     if (closed) {
@@ -141,18 +505,10 @@ async function streamRunEvents(
     }
 
     closed = true;
-    clearInterval(interval);
+    clearInterval(heartbeat);
+    watcher.close();
     response.end();
   };
-
-  await flushEvents();
-  response.write(`: connected\n\n`);
-
-  const interval = setInterval(() => {
-    void flushEvents().catch(() => {
-      close();
-    });
-  }, 50);
 
   response.on("close", close);
   response.on("error", close);
@@ -181,14 +537,30 @@ export function createSpecRailHttpServer(deps: ApiDeps): http.Server {
 
       if (method === "POST" && segments.length === 1 && segments[0] === "tracks") {
         const body = await readJson<TrackRequestBody>(request);
-
-        if (!body.title || !body.description) {
-          sendJson(response, 400, { error: "title and description are required" });
-          return;
-        }
+        assertValidTrackCreateBody(body);
 
         const track = await deps.service.createTrack(body);
         sendJson(response, 201, { track });
+        return;
+      }
+
+      if (method === "GET" && segments.length === 1 && segments[0] === "tracks") {
+        const searchParams = getSearchParams(request);
+        const query: TrackListQuery = {
+          status: (searchParams.get("status") ?? undefined) as TrackStatus | undefined,
+          priority: (searchParams.get("priority") ?? undefined) as TrackRequestBody["priority"] | undefined,
+          page: parsePositiveInteger(searchParams.get("page")),
+          pageSize: parsePositiveInteger(searchParams.get("pageSize")),
+          sortBy: (searchParams.get("sortBy") ?? undefined) as TrackListQuery["sortBy"],
+          sortOrder: (searchParams.get("sortOrder") ?? undefined) as TrackListQuery["sortOrder"],
+        };
+        assertValidTrackListQuery(query);
+
+        const trackPage = await deps.service.listTracksPage(query);
+        sendJson(response, 200, {
+          tracks: trackPage.items,
+          meta: buildListMeta(query, { sortBy: "updatedAt", sortOrder: "desc" }, trackPage.meta),
+        });
         return;
       }
 
@@ -196,7 +568,7 @@ export function createSpecRailHttpServer(deps: ApiDeps): http.Server {
         const track = await deps.service.getTrack(segments[1] ?? "");
 
         if (!track) {
-          sendJson(response, 404, { error: "track not found" });
+          sendError(response, 404, "not_found", "track not found");
           return;
         }
 
@@ -205,48 +577,60 @@ export function createSpecRailHttpServer(deps: ApiDeps): http.Server {
         return;
       }
 
+      if (method === "PATCH" && segments.length === 2 && segments[0] === "tracks") {
+        const body = await readJson<UpdateTrackRequestBody>(request);
+        assertValidTrackUpdateBody(body);
+
+        const track = await deps.service.updateTrack({
+          trackId: segments[1] ?? "",
+          status: body.status,
+          specStatus: body.specStatus,
+          planStatus: body.planStatus,
+        });
+        sendJson(response, 200, { track });
+        return;
+      }
+
       if (method === "POST" && segments.length === 1 && segments[0] === "runs") {
         const body = await readJson<RunRequestBody>(request);
-
-        if (!body.trackId || !body.prompt) {
-          sendJson(response, 400, { error: "trackId and prompt are required" });
-          return;
-        }
+        assertValidRunCreateBody(body);
 
         const run = await deps.service.startRun(body);
         sendJson(response, 201, { run });
         return;
       }
 
+      if (method === "GET" && segments.length === 1 && segments[0] === "runs") {
+        const searchParams = getSearchParams(request);
+        const query: RunListQuery = {
+          trackId: searchParams.get("trackId") ?? undefined,
+          status: (searchParams.get("status") ?? undefined) as RunListQuery["status"],
+          page: parsePositiveInteger(searchParams.get("page")),
+          pageSize: parsePositiveInteger(searchParams.get("pageSize")),
+          sortBy: (searchParams.get("sortBy") ?? undefined) as RunListQuery["sortBy"],
+          sortOrder: (searchParams.get("sortOrder") ?? undefined) as RunListQuery["sortOrder"],
+        };
+        assertValidRunListQuery(query);
+
+        const runPage = await deps.service.listRunsPage(query);
+        sendJson(response, 200, {
+          runs: runPage.items,
+          meta: buildListMeta(query, { sortBy: "createdAt", sortOrder: "desc" }, runPage.meta),
+        });
+        return;
+      }
+
       if (method === "POST" && segments.length === 3 && segments[0] === "runs" && segments[2] === "resume") {
         const body = await readJson<ResumeRunRequestBody>(request);
+        assertValidResumeRunBody(body);
 
-        if (!body.prompt) {
-          sendJson(response, 400, { error: "prompt is required" });
-          return;
-        }
-
-        const existingRun = await deps.service.getRun(segments[1] ?? "");
-
-        if (!existingRun) {
-          sendJson(response, 404, { error: "run not found" });
-          return;
-        }
-
-        const run = await deps.service.resumeRun({ runId: existingRun.id, prompt: body.prompt });
+        const run = await deps.service.resumeRun({ runId: segments[1] ?? "", prompt: body.prompt });
         sendJson(response, 200, { run });
         return;
       }
 
       if (method === "POST" && segments.length === 3 && segments[0] === "runs" && segments[2] === "cancel") {
-        const existingRun = await deps.service.getRun(segments[1] ?? "");
-
-        if (!existingRun) {
-          sendJson(response, 404, { error: "run not found" });
-          return;
-        }
-
-        const run = await deps.service.cancelRun({ runId: existingRun.id });
+        const run = await deps.service.cancelRun({ runId: segments[1] ?? "" });
         sendJson(response, 200, { run });
         return;
       }
@@ -255,7 +639,7 @@ export function createSpecRailHttpServer(deps: ApiDeps): http.Server {
         const run = await deps.service.getRun(segments[1] ?? "");
 
         if (!run) {
-          sendJson(response, 404, { error: "run not found" });
+          sendError(response, 404, "not_found", "run not found");
           return;
         }
 
@@ -267,11 +651,11 @@ export function createSpecRailHttpServer(deps: ApiDeps): http.Server {
         const run = await deps.service.getRun(segments[1] ?? "");
 
         if (!run) {
-          sendJson(response, 404, { error: "run not found" });
+          sendError(response, 404, "not_found", "run not found");
           return;
         }
 
-        await streamRunEvents(response, deps.service, run.id);
+        await streamRunEvents(response, deps.service, deps.eventLogDir, run.id);
         return;
       }
 
@@ -279,7 +663,7 @@ export function createSpecRailHttpServer(deps: ApiDeps): http.Server {
         const run = await deps.service.getRun(segments[1] ?? "");
 
         if (!run) {
-          sendJson(response, 404, { error: "run not found" });
+          sendError(response, 404, "not_found", "run not found");
           return;
         }
 
@@ -288,10 +672,25 @@ export function createSpecRailHttpServer(deps: ApiDeps): http.Server {
         return;
       }
 
-      sendJson(response, 404, { error: "not found" });
+      sendError(response, 404, "not_found", "not found");
     } catch (error) {
+      if (error instanceof RequestValidationError) {
+        sendError(response, error.statusCode, error.code, error.message, error.details);
+        return;
+      }
+
+      if (error instanceof BadRequestError) {
+        sendError(response, error.statusCode, error.code, error.message);
+        return;
+      }
+
+      if (error instanceof NotFoundError) {
+        sendError(response, 404, "not_found", error.message);
+        return;
+      }
+
       const message = error instanceof Error ? error.message : "unknown error";
-      sendJson(response, 500, { error: message });
+      sendError(response, 500, "internal_error", message);
     }
   });
 }
@@ -302,6 +701,7 @@ export function createDefaultServer(): http.Server {
 
   return createSpecRailHttpServer({
     artifactRoot: dependencies.artifactRoot,
+    eventLogDir: dependencies.eventLogDir,
     service: new SpecRailService(dependencies.serviceDependencies),
   });
 }

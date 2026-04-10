@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import type { Execution, ExecutionEvent, Project, Track } from "../domain/types.js";
@@ -16,7 +16,7 @@ interface FileStatePaths {
   eventsDir: string;
 }
 
-function getStatePaths(rootDir: string): FileStatePaths {
+export function getStatePaths(rootDir: string): FileStatePaths {
   return {
     projectsDir: path.join(rootDir, "projects"),
     tracksDir: path.join(rootDir, "tracks"),
@@ -61,6 +61,32 @@ class JsonFileRepository<T extends { id: string }> {
   async update(value: T): Promise<void> {
     await writeJsonFile(path.join(this.dirPath, `${value.id}.json`), value);
   }
+
+  async list(): Promise<T[]> {
+    try {
+      const entries = await readdir(this.dirPath, { withFileTypes: true });
+      const values = await Promise.all(
+        entries
+          .filter((entry) => entry.isFile() && entry.name.endsWith(".json"))
+          .map((entry) => readJsonFile<T>(path.join(this.dirPath, entry.name))),
+      );
+
+      const result: T[] = [];
+      for (const value of values) {
+        if (value) {
+          result.push(value);
+        }
+      }
+
+      return result;
+    } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+        return [];
+      }
+
+      throw error;
+    }
+  }
 }
 
 export class FileProjectRepository implements ProjectRepository {
@@ -94,6 +120,10 @@ export class FileTrackRepository implements TrackRepository {
     return this.repository.getById(trackId);
   }
 
+  list(): Promise<Track[]> {
+    return this.repository.list();
+  }
+
   update(track: Track): Promise<void> {
     return this.repository.update(track);
   }
@@ -114,6 +144,10 @@ export class FileExecutionRepository implements ExecutionRepository {
     return this.repository.getById(executionId);
   }
 
+  list(): Promise<Execution[]> {
+    return this.repository.list();
+  }
+
   update(execution: Execution): Promise<void> {
     return this.repository.update(execution);
   }
@@ -129,16 +163,7 @@ export class JsonlEventStore implements EventStore {
   async append(event: ExecutionEvent): Promise<void> {
     const filePath = path.join(this.eventsDir, `${event.executionId}.jsonl`);
     await ensureDir(path.dirname(filePath));
-
-    const existing = await readFile(filePath, "utf8").catch((error: NodeJS.ErrnoException) => {
-      if (error.code === "ENOENT") {
-        return "";
-      }
-
-      throw error;
-    });
-
-    await writeFile(filePath, `${existing}${JSON.stringify(event)}\n`, "utf8");
+    await appendFile(filePath, `${JSON.stringify(event)}\n`, "utf8");
   }
 
   async listByExecution(executionId: string): Promise<ExecutionEvent[]> {
